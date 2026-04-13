@@ -1,309 +1,223 @@
-# Iron Codebase Modernization Plan
+# Modernization Plan v2: iOS 26 + Liquid Glass Rebrand
 
-## Executive Summary
-
-Iron is a mature, production iOS/watchOS weightlifting tracker (~16,400 lines of Swift across 190 files). It was started around 2018 (originally "Rhino Fit", then "Sunrise Fit") and has accumulated significant compatibility scaffolding for iOS 13/14. The app currently ships with SwiftUI views, a Core Data persistence layer, HealthKit integration, Siri shortcuts, an Apple Watch companion, and a home screen widget.
-
-This plan proposes a phased modernization to raise the deployment target, adopt current Swift and SwiftUI idioms, improve architecture and testability, and prepare the codebase for long-term maintainability.
+> **Status:** This supersedes the original incremental plan. The project direction has shifted to a **ground-up modernization targeting iOS 26 only**, with **Liquid Glass** as the UI paradigm, published under a **new app name / bundle identifier** as a separate App Store listing.
 
 ---
 
-## Current State Assessment
+## Direction Summary
 
-### Strengths
-- **SwiftUI-first UI** with a clear feature-based directory layout (`Feed`, `History`, `Workout`, `Exercises`, `Settings`)
-- **Shared `WorkoutDataKit` framework** cleanly separates data models from UI
-- **Comprehensive backup/restore system** with versioned JSON serialization
-- **Good test coverage** for data-critical paths (migrations, backup/restore, Core Data operations)
-- **Multi-platform support**: iOS app, watchOS companion, widget, Siri intents
+| Axis | Decision |
+|------|----------|
+| **Deployment target** | iOS 26.0, iPadOS 26.0, watchOS 26.0 |
+| **Swift language mode** | Swift 6 (with strict concurrency) |
+| **UI paradigm** | Liquid Glass (`.glassEffect`, `GlassEffectContainer`, auto-adoption in `TabView`/`NavigationStack`/toolbars) |
+| **Persistence** | SwiftData (new), with one-way import from legacy Iron backups |
+| **State management** | `@Observable` macro throughout; dependency injection via `@Environment` |
+| **App lifecycle** | SwiftUI `App` + `WindowGroup` (no `AppDelegate`/`SceneDelegate`) |
+| **App identity** | New bundle ID, new name (`[NEW_APP_NAME]` TBD), new app icon |
+| **Original Iron app** | Preserved unchanged on the App Store; this is a separate listing |
+| **Backward compatibility** | None — no `#available` fallbacks, no UIKit bridges for things SwiftUI now does natively |
 
-### Key Problem Areas
-
-| Area | Issue | Impact |
-|------|-------|--------|
-| **Deployment target** | iOS 13 compatibility code throughout | ~30 `#available` checks, entire UIKit fallback paths |
-| **App lifecycle** | `@UIApplicationMain` + `AppDelegate` + `SceneDelegate` | Outdated; prevents adopting SwiftUI App lifecycle |
-| **Navigation** | `NavigationView` + `NavigationLink` (62 usages across 25 files) | Deprecated since iOS 16; no programmatic navigation |
-| **Deprecated APIs** | `ActionSheet` (35 usages), `.navigationBarItems`, `.navigationBarTitle` | Will trigger warnings on modern Xcode |
-| **Type erasure hacks** | `AnyView` / `.typeErased` (13 usages) | Hurts SwiftUI diffing performance |
-| **Singletons everywhere** | `WorkoutDataStorage.shared`, `ExerciseStore.shared`, `SettingsStore.shared`, `RestTimerStore.shared` | Tight coupling, hard to test, prevents DI |
-| **Core Data + SwiftUI friction** | Manual `objectWillChange.send()` propagation (178 lines in `WorkoutDataStorage`) | Fragile, error-prone |
-| **`OrCrash` patterns** | 44 usages of `saveOrCrash`, `finishOrCrash`, `deleteOrCrash` | Silent crashes in production |
-| **No CI/CD** | No GitHub Actions, no automated testing | Regressions go unnoticed |
-| **Untyped Core Data collections** | Constant `compactMap { $0 as? WorkoutExercise }` casts from `NSOrderedSet` | Verbose, unsafe |
+> **Note on iOS version numbering:** Apple jumped from iOS 18 to iOS 26 at WWDC 2025 (year-based versioning aligned across all platforms). "iOS 24" mentioned in planning is interpreted as iOS 26 — the current version with Liquid Glass.
 
 ---
 
-## Phase 1: Foundation & Build Infrastructure (Low Risk)
+## Why This Is Effectively a Rewrite, Not a Refactor
 
-**Goal:** Establish CI, raise the deployment floor, remove dead code.
+The previous plan proposed 6 phases of incremental refactoring inside the existing codebase. Given the new direction, incremental refactoring is the wrong tool:
 
-### 1.1 Add GitHub Actions CI
-- Create a workflow that builds the `Iron` scheme and runs `IronTests` on every push/PR.
-- Use `xcodebuild` with an iOS 17+ simulator.
-- This gives a safety net for all subsequent refactoring.
+1. **The entire UI layer changes shape.** Liquid Glass is not a skin — it changes how navigation, tabs, sheets, and floating controls compose. `NavigationView`, `ActionSheet`, `AnyView`-wrapped sheet factories, manual `Binding(get:set:)` patterns, and `UITabView` fallbacks all go away.
 
-### 1.2 Raise Minimum Deployment Target to iOS 16
-The App Store shows iOS 16+ covers >95% of active devices. This unlocks:
-- Native `NavigationStack` / `NavigationSplitView`
-- `confirmationDialog` (replaces `ActionSheet`)
-- `Label`, `InsetGroupedListStyle`, `textCase`, `redacted` without `#available`
-- `@StateObject` consistently available
-- Chart framework from Apple (potential `Charts` package replacement)
+2. **State management changes shape.** Moving from 12 `ObservableObject` singletons to `@Observable` + DI touches every view that reads state.
 
-**Actions:**
-- Update deployment target in Xcode project settings for all targets.
-- Delete `SwiftUISupport.swift` entirely (all compat wrappers become unnecessary).
-- Delete `UITabView.swift` and the entire iOS 13 `UIKit` tab fallback in `ContentView.swift`.
-- Remove all `#available(iOS 13.3/14/15/16)` conditional checks and keep only the modern path.
-- Remove `#unavailable(iOS 16.0)` tab bar appearance hack in `AppDelegate`.
+3. **Persistence can be rebuilt cleanly.** The legacy Core Data model has 4 versions of migration policies and 178 lines of manual `objectWillChange` propagation. SwiftData (with iOS 26's model inheritance) lets us model the domain natively, with a one-way importer for users who migrate from the legacy Iron app via backup file.
 
-### 1.3 Remove Legacy Migration Code
-- The TODO `"remove in future when every user should've been migrated"` in `AppDelegate` refers to `migrateToAppGroupIfNecessary()` calls. If these migrations are old enough (pre-2020 era), gate them behind a version check or remove entirely.
-- Clean up the `ExerciseWithOldId` migration path in `ExerciseStore` if no longer needed.
+4. **Concurrency model changes.** Swift 6.2's "approachable concurrency" (caller-isolation by default, explicit `@concurrent`) eliminates most of the `DispatchQueue.main.async` and implicit `@MainActor` wrestling.
 
-### 1.4 Clean Up Old Project Name References
-- Update copyright headers still referencing "Rhino Fit" and "Sunrise Fit" to "Iron".
+However, **the business domain has not changed**. Workouts, exercises, sets, plans, routines, rest timers, backup format, and HealthKit/WatchConnectivity integration all remain. Much logic is salvageable. See the Salvage Inventory below.
 
 ---
 
-## Phase 2: SwiftUI App Lifecycle & Navigation Modernization (Medium Risk)
+## Salvage Inventory (What to Keep)
 
-**Goal:** Adopt the modern SwiftUI app lifecycle and navigation model.
+These components are largely domain logic and can be ported with minor changes:
 
-### 2.1 Migrate to SwiftUI `@main` App Lifecycle
-Replace `AppDelegate` + `SceneDelegate` with a SwiftUI `App` struct:
+| Component | Location | Notes |
+|-----------|----------|-------|
+| Exercise database | `Iron/everkinetic-data/` | JSON + PDFs; ship as-is |
+| `Exercise` value type | `WorkoutDataKit/Model/Exercise.swift` | Already a `struct`; drop `everkineticId` Int + `customEverkineticId == 10000` convention in favor of a `Source` enum |
+| Muscle group/name lookup tables | `Exercise.swift` | Keep; potentially localize |
+| `WeightUnit` + one-rep-max calc | `Shared/Data/Model/WeightUnit.swift` | Pure value type |
+| `IronBackup` JSON schema | `Shared/Data/Model/IronBackup.swift` | Needed as import format for migrating users |
+| `WorkoutExerciseChartDataGenerator` logic | `Shared/Data/WorkoutExerciseChartDataGenerator.swift` | Rewire to SwiftData + Swift Charts |
+| Body-weight → HealthKit sync logic | `Iron/HealthKit/HealthManager.swift` | Port as `actor` |
+| Watch `WorkoutSessionManager` HKWorkoutSession handling | `WatchIron Extension/WorkoutSessionManager.swift` | Port as `actor` |
+| Quotes asset | `Iron/quotes/` | Keep |
+| Test fixtures (backup files, mock data) | `IronTests/iron_backups/`, `MockWorkoutData.swift` | Keep for import/regression tests |
 
-```swift
-@main
-struct IronApp: App {
-    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-                .environment(\.managedObjectContext, ...)
-                .environmentObject(...)
-        }
-    }
-}
-```
-
-- Move `SceneState` into a proper `@Observable` class (see Phase 3).
-- Move scene lifecycle logic (`sceneWillEnterForeground`, etc.) into `.onReceive` modifiers on the root view or use the `@Environment(\.scenePhase)` modifier.
-- Keep `@UIApplicationDelegateAdaptor` for intent handling and `applicationWillTerminate` backup logic.
-- Delete `SceneDelegate.swift`.
-
-### 2.2 Replace `NavigationView` with `NavigationStack` / `NavigationSplitView`
-- **62 usages across 25 files** need migration.
-- `NavigationView` + `.navigationViewStyle(StackNavigationViewStyle())` becomes `NavigationStack`.
-- iPad split-view layouts (History, Exercises) become `NavigationSplitView`.
-- Remove the iPad `.padding(.leading, 1)` hack (line 314 in `CurrentWorkoutView`, line 106 in `HistoryView`) -- `NavigationSplitView` handles this natively.
-- Introduce a `Router` / navigation path pattern for programmatic navigation where needed.
-
-### 2.3 Replace Deprecated Sheet/Alert APIs
-- Replace all `ActionSheet` (35 usages) with `confirmationDialog`.
-- Replace `.actionSheet(item:)` / `.actionSheet(isPresented:)` with `.confirmationDialog`.
-- Replace `.alert(item:)` using the older API with the modern `alert(_:isPresented:actions:message:)`.
-- Replace `.navigationBarTitle` with `.navigationTitle`.
-- Replace `.navigationBarItems` with `.toolbar { ToolbarItem(...) }`.
-
-### 2.4 Eliminate `AnyView` Type Erasure
-- The `sheetView(type:) -> AnyView` pattern in `FeedView`, `CurrentWorkoutView`, etc. should be replaced with `@ViewBuilder` returning concrete types, or with a `switch` inside a `sheet` closure directly.
-- Delete `View+TypeErased.swift`.
+### What to Delete or Rebuild
+- `SwiftUISupport.swift`, `UITabView.swift`, `VisualEffectView.swift`, `AnimatedImageView.swift`, `SearchField.swift`, `Refresher.swift`, `NumericKeyboard.swift`, `PlaceholderModifier.swift` — all replaced by stock SwiftUI in iOS 26
+- `ChartsBarChartViewRepresentable.swift`, `ChartsLineChartViewRepresentable.swift`, `StyledBarChartView.swift`, `StyledLineChartView.swift`, `BalloonMarker.swift` — replaced by Swift Charts (and drop the `Charts` SPM dependency)
+- `AppDelegate.swift`, `SceneDelegate.swift` — replaced by SwiftUI `App`
+- All `*OrCrash` helpers — replaced by proper `throws` + error surfacing
+- The manual `sendObjectsWillChange` Core Data propagator — SwiftData fires observations automatically
+- All `#available(iOS 13/14/15/16)` branches (~30 sites) — the non-compat branch becomes the only path
+- `View+TypeErased` and all `AnyView` wrappers — replaced with `@ViewBuilder` or direct `switch`
+- `UITabView` UIKit wrapper — `TabView` is the only path on iOS 26
 
 ---
 
-## Phase 3: Architecture & State Management (Medium-High Risk)
+## Phased Delivery
 
-**Goal:** Improve testability, reduce coupling, adopt modern Swift patterns.
+Each phase lands as its own PR. Phases are ordered to keep the project compiling and the Watch + Widget + Intents targets alive at every step.
 
-### 3.1 Adopt `@Observable` Macro (iOS 17)
-If the deployment target is raised to iOS 17 (or when ready):
-- Convert `ExerciseStore`, `SettingsStore`, `RestTimerStore`, `SceneState`, `PinnedChartsStore` from `ObservableObject` + `@Published` to `@Observable`.
-- This eliminates the need for `@ObservedObject` / `@EnvironmentObject` everywhere and enables fine-grained observation (better performance).
-- SwiftUI views would use `@Environment` or direct property access instead.
+### Phase 0: Rebranding & Foundation *(this PR)*
+- Write this plan
+- Bump `IPHONEOS_DEPLOYMENT_TARGET` to 26.0 (all targets)
+- Bump `WATCHOS_DEPLOYMENT_TARGET` to 26.0
+- Bump `SWIFT_VERSION` to 6.0
+- Update README Xcode requirement
 
-If staying on iOS 16 for now, this step can wait, but all new code should be written with the migration in mind.
+*Not in this PR:* renaming targets, schemes, bundle identifiers — those happen in Phase 1 once we agree on the new name and have a build to validate against.
 
-### 3.2 Dependency Injection Over Singletons
-The current pattern of `.shared` singletons makes unit testing nearly impossible:
+### Phase 1: Rename & New App Identity
+- Decide on `[NEW_APP_NAME]` (open question — see bottom of document)
+- Rename the primary target, scheme, and product name
+- Change bundle identifier (new App Store record)
+- New App Group identifier (do **not** reuse `group.com.karim.Iron.*` — that's tied to the existing Iron app)
+- New iCloud container identifier
+- New app icon + marketing assets
+- Replace remaining `Karim Abou Zeid` copyright headers
+- Keep the Xcode project file in place (preserves git history); rename inside it
 
-```swift
-// Current (hard to test):
-WorkoutDataStorage.shared.persistentContainer.viewContext
-ExerciseStore.shared
-SettingsStore.shared
-```
+### Phase 2: Kill the Compat Layer *(mechanical cleanup)*
+- Delete `Iron/UI/SwiftUISupport.swift`
+- Delete `Shared/UI/SwiftUI/View/UITabView.swift`
+- In `ContentView.swift`, drop the `if #available(iOS 14, *)` / UITabView fallback branch — keep only the `TabView` branch
+- Replace `listStyleCompat_InsetGroupedListStyle()` → `.listStyle(.insetGrouped)` in all 35 call sites
+- Delete every `if #available(iOS 13.3/14/15/16)` check, keeping only the modern branch
+- Delete the `#unavailable(iOS 16.0)` tab bar hack in `AppDelegate`
+- Remove `@available(iOS 14.0, *)` annotations (e.g. on `WidgetKind`)
 
-**Proposed approach:**
-- Create an `AppDependencies` container (or use SwiftUI's `@Environment`):
-  ```swift
-  struct AppDependencies {
-      let workoutStorage: WorkoutDataStorage
-      let exerciseStore: ExerciseStore
-      let settingsStore: SettingsStore
-      let restTimerStore: RestTimerStore
-  }
-  ```
-- Inject via `@Environment` / `@EnvironmentObject` from the app root.
-- Keep the `.shared` static properties as conveniences for the production app, but all views/logic should receive dependencies via injection.
-- This enables proper test isolation without global mutable state.
+### Phase 3: SwiftUI App Lifecycle
+- Replace `@UIApplicationMain AppDelegate` + `SceneDelegate` with a single SwiftUI `App` struct
+- Hoist intent handling into `.onOpenURL` / `.onContinueUserActivity` / `App Intents`
+- Move `applicationWillTerminate` auto-backup into `@Environment(\.scenePhase)` watcher on `.background`
+- Delete `SceneDelegate.swift`; shrink `AppDelegate.swift` to only what `@UIApplicationDelegateAdaptor` still needs (likely nothing)
+- Replace old `INIntent`-based handlers (`IronIntents/`) with **App Intents** (iOS 16+ framework; iOS 26 hardens it further) — this also gives us Shortcuts support for free and lets us delete the `IronIntents` target
 
-### 3.3 Refactor Core Data `objectWillChange` Propagation
-The 178-line `sendObjectsWillChange` method in `WorkoutDataStorage.swift` manually walks the entire Core Data object graph to notify SwiftUI of changes. This is fragile and error-prone.
+### Phase 4: Navigation Modernization (Liquid Glass comes free here)
+- Replace every `NavigationView` (62 usages / 25 files) with `NavigationStack` or `NavigationSplitView`
+  - `History`, `Exercises`, `Feed`, `Settings` → `NavigationSplitView` for iPad
+  - `Workout` tab → `NavigationStack` (single-column, modal sheets)
+- Replace all `ActionSheet` (35 usages) with `.confirmationDialog`
+- Replace `.navigationBarTitle` → `.navigationTitle`
+- Replace `.navigationBarItems` → `.toolbar { ToolbarItem { ... } }`
+- Add `ToolbarSpacer(.flexible)` where appropriate
+- Eliminate all `AnyView` / `.typeErased` — use `@ViewBuilder`
+- Replace the manual `Binding(get:set:)` TextField patterns in `CurrentWorkoutView` with `@Bindable`
+- **Liquid Glass adoption:** TabView, NavigationStack, toolbars, and sheets automatically adopt Liquid Glass once compiled against the iOS 26 SDK. No explicit opt-in needed for system chrome.
 
-**Options:**
-- Use `@FetchRequest` more extensively instead of `@ObservedObject` on individual managed objects.
-- Use `NSManagedObjectContext.automaticallyMergesChangesFromParent` with proper child contexts.
-- If on iOS 17+, use SwiftData or at minimum the improved Core Data + SwiftUI integration.
+### Phase 5: State & Dependencies
+- Convert all stores to `@Observable`:
+  - `SettingsStore`, `RestTimerStore`, `PinnedChartsStore`, `BackupFileStore`, `ExerciseStore`, `SceneState`, `BodyWeightFetcher`, `HealthManager`, `NotificationManager`, `WatchConnectionManager`, `WorkoutSessionManagerStore` (Watch), `WorkoutSessionManager` (Watch)
+- Introduce an `AppEnvironment` struct with explicit dependencies; inject via `.environment()` from the root `App`
+- Delete `.shared` static properties; tests get a test `AppEnvironment`
+- Replace manual `objectWillChange.send()` calls (now that `@Observable` tracks mutations)
+- Mark HealthKit, Watch, and HKWorkoutSession boundary classes as `actor` where appropriate; audit `Sendable` conformance
+- Enable `SWIFT_STRICT_CONCURRENCY = complete` and address the fallout
 
-### 3.4 Replace `OrCrash` Patterns with Proper Error Handling
-The 44 usages of `saveOrCrash`, `finishOrCrash`, `deleteOrCrash`, `cancelOrCrash` will crash in production when unexpected states occur.
+### Phase 6: Persistence — Core Data → SwiftData
+- Define SwiftData `@Model` types mirroring the existing entities, exploiting **model inheritance** (new in iOS 26) for shared `uuid`/`createdAt` base models
+- Build a **one-way importer** that reads the legacy `IronBackup` JSON (v3) and writes into the SwiftData store — this is how existing Iron users migrate their data
+- Add a "Import from Iron backup" screen to the onboarding flow
+- Delete `WorkoutDataKit` framework; move models into a Swift package or into the app target directly
+- Replace the manual `sendObjectsWillChange` propagator with native `@Observable` SwiftData models
+- Delete all `*OrCrash` methods; surface persistence errors through an `ErrorBanner` environment value
 
-- Replace with `do/catch` blocks that surface errors to the UI via alerts or banners.
-- At minimum, log the error and fail gracefully rather than crashing.
+### Phase 7: Liquid Glass Polish
+- Custom floating controls use `.glassEffect()`:
+  - The rest-timer banner → `.glassEffect(.regular.tint(timerColor).interactive(), in: .capsule)`
+  - Floating "Finish Workout" button (if we introduce one)
+- Wrap related glass views in `GlassEffectContainer` (e.g., timer banner + controls)
+- Add `.tabBarMinimizeBehavior(.onScrollDown)` to the main `TabView`
+- Add a `.search` role tab for the Exercises search
+- Use `.tabViewBottomAccessory` for the rest-timer banner — keeps it visible across tabs
+- Use `.matchedTransitionSource` + `.navigationTransition(.zoom(sourceID:in:))` for workout → detail transitions
+- Use `.buttonStyle(.glassProminent)` on primary actions
+- Use `ConcentricRectangle` for container-aware rounded backgrounds
+- Replace the `VisualEffectView` UIKit wrapper (only where a background material is still wanted under content — glass itself never stacks on glass)
 
-### 3.5 Type-Safe Core Data Collections
-Throughout the codebase, `NSOrderedSet` is cast with `compactMap { $0 as? WorkoutExercise }`. Create typed accessor extensions:
+### Phase 8: Charts, Search, Sharing, Feedback
+- Replace the `Charts` SPM package with **Swift Charts** for all chart views (`ExerciseChartView`, `ActivityCalendarView`, `ActivityWorkoutsPerWeekView`, `ActivitySummaryLast7DaysView`)
+- Evaluate **Swift Charts 3D** for exercise progression visualizations (iOS 26 new)
+- Replace the custom `SearchField` with `.searchable()` and `.searchToolbarBehavior(.minimized)`
+- Replace the custom `ActivitySheet` wrapper with `ShareLink`
+- Replace `UINotificationFeedbackGenerator` calls with `.sensoryFeedback(.success, trigger:)` (iOS 17+)
+- Replace `AudioServicesPlaySystemSound(1103)` in workout finish with a more native pattern (or drop — `.sensoryFeedback(.success)` may suffice)
 
-```swift
-extension Workout {
-    var typedWorkoutExercises: [WorkoutExercise] {
-        workoutExercises?.array as? [WorkoutExercise] ?? []
-    }
-}
-```
+### Phase 9: Watch App Rewrite (watchOS 26)
+- Port `WorkoutSessionManager` / `WorkoutSessionManagerStore` to `@Observable` + `actor`-backed HKWorkoutSession access
+- Rewrite `PhoneConnectionManager` / `WatchConnectionManager` message payloads as **typed Swift structs** (`Codable`), replacing the current `[String: Any]` dictionaries keyed by `PayloadKey`
+- Keep backwards payload compatibility only within the new app (no need to interop with the legacy Iron app)
+- Adopt Liquid Glass on the Watch (it applies to watchOS 26 too)
 
-Apply this to all Core Data relationships to eliminate repetitive casting.
+### Phase 10: CI, Testing, Quality
+- GitHub Actions: `xcodebuild` against iOS 26 simulator + `xcodebuild test` on every push
+- Port the existing migration tests against the SwiftData importer
+- Expand coverage: workout lifecycle, rest-timer state machine, Watch payload encoding/decoding
+- SwiftUI previews for every major screen (with `#Preview` macro, no `#if DEBUG`)
+- Address remaining deprecation warnings
 
----
+### Phase 11 *(optional / speculative)*: Foundation Models
+iOS 26's new **Foundation Models framework** gives on-device LLM access with structured output (`@Generable`, `@Guide`). Potential use cases for a workout app:
+- Auto-generate workout titles from completed exercises (currently done with hard-coded muscle-group heuristic)
+- Natural-language workout notes → structured set data
+- Weekly summary generation
 
-## Phase 4: UI & UX Modernization (Medium Risk)
-
-**Goal:** Adopt modern SwiftUI components and improve the user experience.
-
-### 4.1 Replace Third-Party Charts with Swift Charts
-- The app uses the `Charts` SPM package (DGCharts/ChartsLineChartViewRepresentable) for exercise history charts.
-- Apple's Swift Charts framework (iOS 16+) provides native, SwiftUI-first charting.
-- Replace `StyledLineChartView`, `StyledBarChartView`, `ChartsLineChartViewRepresentable`, `ChartsBarChartViewRepresentable`, and `BalloonMarker` with native Swift Charts views.
-- This removes a third-party dependency and UIKit bridging overhead.
-
-### 4.2 Modernize Shared UI Components
-- Replace `VisualEffectView` (UIKit wrapper) with SwiftUI's `.background(.ultraThinMaterial)`.
-- Replace `AnimatedImageView` (UIKit `UIImageView`) with SwiftUI animation APIs.
-- Replace custom `SearchField` with SwiftUI's `.searchable()` modifier.
-- Replace custom `Refresher` with `.refreshable()`.
-- Replace `NumericKeyboard` UIKit wrapper with SwiftUI's keyboard type modifiers.
-
-### 4.3 Adopt Modern SwiftUI Idioms
-- Use `@Bindable` (iOS 17) or `@Binding` more effectively instead of the manual `Binding(get:set:)` pattern seen in `CurrentWorkoutView` (lines 90-98, 109-118).
-- Use `LabeledContent` for settings rows.
-- Use `.sensoryFeedback()` (iOS 17) instead of direct `UINotificationFeedbackGenerator` calls.
-- Use `ShareLink` instead of custom `ActivitySheet` wrapper.
-
----
-
-## Phase 5: Data Layer Improvements (High Risk -- Requires Careful Migration)
-
-**Goal:** Modernize persistence, improve data safety.
-
-### 5.1 Evaluate SwiftData Migration
-For iOS 17+, SwiftData could replace Core Data for new entities. However, given:
-- 4 existing Core Data model versions with migration policies
-- Complex `Codable` conformance on `NSManagedObject` subclasses
-- Watch connectivity depending on Core Data
-
-A full SwiftData migration is **not recommended** in the near term. Instead:
-- Keep Core Data but adopt `NSPersistentContainer` with CloudKit (`NSPersistentCloudKitContainer`) if iCloud sync is desired beyond file-based backup.
-- Use `@FetchRequest` and `@SectionedFetchRequest` more effectively.
-
-### 5.2 Improve Backup System
-- The current backup system silently swallows errors in `createCustomExercise`, `updateCustomExercise`, `deleteCustomExercise` (empty `catch` blocks that just `return`).
-- Add proper error propagation and user-facing error messages.
-- Consider adding UUID uniqueness validation (currently skipped with a comment about performance).
-
-### 5.3 Strengthen Core Data Validation
-- The `validateConsistency()` method has a TODO about combining errors with `super`.
-- Implement proper `NSValidationMultipleErrorsError` aggregation.
+Gate behind a feature flag; not required for initial launch.
 
 ---
 
-## Phase 6: Testing & Quality (Ongoing)
-
-### 6.1 Expand Test Coverage
-Current tests cover: data migration, backup/restore, Core Data operations, exercise loading.
-
-**Missing coverage:**
-- ViewModel/Store logic tests (exercise filtering, chart data generation, settings)
-- Workout lifecycle tests (start -> add exercises -> complete sets -> finish)
-- Watch connectivity message encoding/decoding
-- UI snapshot tests for key screens
-
-### 6.2 Add SwiftUI Previews
-- Many previews reference `MockWorkoutData` but are gated behind `#if DEBUG`.
-- Ensure all major views have working previews with representative data.
-- Consider Xcode Preview assets for consistent testing.
-
-### 6.3 Static Analysis
-- Enable strict concurrency checking (`SWIFT_STRICT_CONCURRENCY = complete`).
-- Address any `Sendable` warnings in the Core Data and Watch connectivity layers.
-- Enable and address all SwiftUI deprecation warnings.
-
----
-
-## Recommended Execution Order
+## Execution Order (Revised)
 
 ```
-Phase 1 (Foundation)          ~1-2 weeks    Low risk
-  |
-  v
-Phase 2 (Lifecycle/Nav)       ~2-3 weeks    Medium risk
-  |
-  v
-Phase 4 (UI Modernization)    ~2-3 weeks    Medium risk (can partially overlap with Phase 2)
-  |
-  v
-Phase 3 (Architecture)        ~3-4 weeks    Medium-high risk
-  |
-  v
-Phase 6 (Testing)             Ongoing       Low risk
-  |
-  v
-Phase 5 (Data Layer)          ~2-4 weeks    High risk (do last, with comprehensive tests in place)
+Phase 0 (Foundation/Bump)   ← this PR
+Phase 1 (Rename)            ← needs NEW_APP_NAME decision
+Phase 2 (Compat cleanup)    ← mechanical; unblocks everything else
+Phase 3 (App lifecycle)
+Phase 4 (Navigation / auto-Liquid-Glass)
+Phase 5 (State / DI / concurrency)
+Phase 6 (SwiftData + import)    ← biggest risk; heaviest test surface
+Phase 7 (Explicit Liquid Glass polish)
+Phase 8 (Charts / Search / Sharing)
+Phase 9 (Watch rewrite)
+Phase 10 (CI + tests)           ← partially concurrent throughout
+Phase 11 (Foundation Models)    ← post-launch
 ```
-
-## Migration Checklist Summary
-
-- [ ] **Phase 1.1** - GitHub Actions CI pipeline
-- [ ] **Phase 1.2** - Raise deployment target to iOS 16, delete compat code
-- [ ] **Phase 1.3** - Remove legacy migration code
-- [ ] **Phase 1.4** - Clean up old project name references
-- [ ] **Phase 2.1** - SwiftUI `@main` App lifecycle
-- [ ] **Phase 2.2** - `NavigationStack` / `NavigationSplitView`
-- [ ] **Phase 2.3** - Replace deprecated sheet/alert/toolbar APIs
-- [ ] **Phase 2.4** - Eliminate `AnyView` type erasure
-- [ ] **Phase 3.1** - Adopt `@Observable` macro
-- [ ] **Phase 3.2** - Dependency injection container
-- [ ] **Phase 3.3** - Refactor Core Data change propagation
-- [ ] **Phase 3.4** - Replace `OrCrash` with proper error handling
-- [ ] **Phase 3.5** - Type-safe Core Data collections
-- [ ] **Phase 4.1** - Replace third-party Charts with Swift Charts
-- [ ] **Phase 4.2** - Modernize shared UI components
-- [ ] **Phase 4.3** - Adopt modern SwiftUI idioms
-- [ ] **Phase 5.1** - Evaluate SwiftData (deferred)
-- [ ] **Phase 5.2** - Improve backup system error handling
-- [ ] **Phase 5.3** - Strengthen Core Data validation
-- [ ] **Phase 6.1** - Expand test coverage
-- [ ] **Phase 6.2** - SwiftUI previews
-- [ ] **Phase 6.3** - Strict concurrency checking
 
 ---
 
-## Risk Mitigation
+## Open Decisions (need your input)
 
-1. **Every phase should be a separate PR** with thorough testing before merge.
-2. **Phase 2.2 (Navigation)** is the highest-churn change -- do it in sub-PRs per feature area (Workout, History, Exercises, Feed, Settings).
-3. **Keep the Watch extension working** at every step -- it has its own lifecycle and connectivity assumptions.
-4. **Core Data model changes** (Phase 5) must include a new model version and tested migration policy.
-5. **Run the full test suite and manually test on-device** after each phase, especially the workout start/finish flow, backup/restore, and Watch companion.
+1. **New app name.** Placeholder `[NEW_APP_NAME]` throughout. Candidates to consider (not prescriptive): *Hoist*, *Reps*, *Barbell*, *Plated*, *Load*, *Lift*, *Anvil*, *Ingot*, *Forge*. Keep in mind the original is called *Iron* — choosing something in the same semantic neighborhood helps users find the successor.
+2. **New bundle ID prefix.** Suggest `com.andreashausberger.<name>` (matching your GitHub handle).
+3. **Keep WorkoutDataKit as a separate framework, or collapse into the app target?** Collapsing simplifies the project; keeping it helps modularity and test isolation. Recommendation: **collapse** — the framework split was historically about sharing with the Watch extension, but SwiftData models can be shared more simply via a Swift package or internal module.
+4. **Drop `IronIntents` / `IronIntentsUI` targets in favor of App Intents?** Recommendation: **yes** — App Intents is the iOS 16+ framework that replaces `INIntent`, unifies with Shortcuts/Siri, and supports iOS 26's interactive widgets & Live Activities.
+5. **Keep iPad as a first-class target?** The existing code has several iPad workarounds (`UIDevice.current.userInterfaceIdiom == .pad`). With `NavigationSplitView` this gets cleaner. Assuming **yes**.
+6. **iCloud sync strategy.** Legacy app uses file-based iCloud backup. SwiftData + CloudKit (`ModelConfiguration(cloudKitDatabase: .automatic)`) gives live sync. Recommendation: **adopt CloudKit sync** from day one — it's a major UX upgrade and is well-supported in iOS 26.
+7. **HealthKit as read-only or read-write?** Current app writes workouts to HealthKit. Keep that behavior.
+8. **Free, paid, or freemium?** Affects whether we wire up StoreKit 2 / `SubscriptionOfferView`. Recommendation: start free, add freemium later if desired.
+
+---
+
+## Risk Register
+
+| Risk | Mitigation |
+|------|------------|
+| Breaking user data during legacy-Iron → new-app migration | One-way JSON importer with a full regression suite against `IronTests/iron_backups/` fixtures before shipping |
+| SwiftData bugs / gotchas in iOS 26 | Keep a rollback path: the importer is idempotent; we can re-import if the store is nuked |
+| Liquid Glass performance on older iPhone 11-class devices | Use `GlassEffectContainer`; profile with Instruments; test on min-spec hardware |
+| Watch app regressions (HKWorkoutSession is fragile) | Port watchOS last (Phase 9), after iOS is stable |
+| Strict concurrency fallout ballooning scope | Enable `complete` mode only in Phase 5 after the singletons are gone; address warnings file-by-file |
+| Losing existing Iron users who don't discover the new app | Ship a final update to Iron that points to the new app (requires access to the legacy App Store listing — may or may not be in scope for this fork) |
